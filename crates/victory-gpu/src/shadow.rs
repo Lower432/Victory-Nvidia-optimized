@@ -189,7 +189,7 @@ pub(crate) fn cards() -> bool {
 ///   27-44 ms a frame, and the release build ran gameplay at 21-25 fps
 ///   (2026-11-26, logs coolfox-20261126-134258 / -140021 / -140546).
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
+///   ~13.5–15.2 GiB): `(4, 3072)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
 ///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
 ///   still leave headroom for textures and render targets.
@@ -203,7 +203,7 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     if budget_mb <= TWELVE_GIB_MB {
         (16, (budget_mb * 18 / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
-        (4, 2048)
+        (4, 3072)
     } else {
         (1, (budget_mb / 4).min(8192))
     }
@@ -229,7 +229,7 @@ fn resolve_card_limits(
 /// shaders write takes its size twice), both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
 /// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
-/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
+/// `<= 12 GiB` budgets, 4 MiB / 3072 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
 /// on `>= 20 GiB` budgets), and explicit env vars always override.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -508,13 +508,16 @@ fn window_card_most() -> u64 {
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
-/// bytes: none when it is not known; 9% of it, at most 1024 MiB, from 8 GiB
-/// on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
-/// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
-/// title's allocator off the bus: the release build's gameplay went from
-/// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+/// bytes: none when it is not known; 9% of it (at most 1024 MiB) for 8-12 GiB,
+/// 21% clamped to `2048..=3072` MiB on 16 GB cards, and 20% (up to 4096 MiB)
+/// from 20 GiB on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the
+/// copies of title buffers at 2048 ([`default_card_limits_mb`]), moved the
+/// reads of the title's allocator off the bus: the release build's gameplay
+/// went from 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 20 * 1024 => (mb / 5).min(4096),
+        Some(mb) if mb > 12 * 1024 => (mb * 21 / 100).clamp(2048, 3072),
         Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
         _ => 0,
     }
@@ -655,8 +658,21 @@ pub(crate) fn window_line() {
 /// most [`window_card_most`] bytes of them in all. The texture queue counts
 /// what the card holds, so the textures' share shrinks by what the windows
 /// take: at most the windows' room, which the budget rule meant for them.
+fn windows_late_for(override_val: Option<&str>, local_vram_budget: Option<u64>) -> bool {
+    match override_val.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => local_vram_budget.is_some_and(|b| (b >> 20) > 12 * 1024),
+    }
+}
+
 fn windows_late() -> bool {
-    crate::asked_for!("VICTORY_WINDOWS_LATE")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let override_val = std::env::var("VICTORY_WINDOWS_LATE").ok();
+        let budget = host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        windows_late_for(override_val.as_deref(), budget)
+    })
 }
 
 /// The hundredths of the card's budget a new window may fill it to.
@@ -6067,11 +6083,11 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
 
-        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
+        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15.2 GiB.
+        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 3072));
+        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 3072));
+        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 3072));
+        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 3072));
 
         // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
         assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
@@ -6089,11 +6105,23 @@ mod window_tests {
     #[test]
     fn window_room_follows_the_budget() {
         const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
-        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
-        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);
+        assert_eq!(super::default_window_card_mb(Some(11229 * MIB)), 1010);
+        assert_eq!(super::default_window_card_mb(Some(15293 * MIB)), 3072);
+        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 4096);
+    }
+
+    #[test]
+    fn windows_late_defaults_above_12gb_and_respects_overrides() {
+        const GIB: u64 = 1 << 30;
+        assert!(!super::windows_late_for(None, None));
+        assert!(!super::windows_late_for(None, Some(12 * GIB)));
+        assert!(super::windows_late_for(None, Some(15 * GIB)));
+        assert!(!super::windows_late_for(Some("0"), Some(16 * GIB)));
+        assert!(super::windows_late_for(Some("1"), Some(8 * GIB)));
     }
 
     /// An ask that may take any window takes the longest that holds all of
