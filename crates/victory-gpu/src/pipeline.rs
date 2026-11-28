@@ -474,6 +474,13 @@ pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
 }
 
+/// Draws and dispatches whose wait was skipped on repeat frames after
+/// exhausting an earlier frame's wait budget while still compiling.
+#[cfg(windows)]
+pub(crate) fn take_skipped_repeat() -> u64 {
+    make::take_skipped_repeat()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

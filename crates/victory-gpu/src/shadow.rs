@@ -2964,6 +2964,16 @@ mod merge_tests {
     }
 
     #[test]
+    fn word_runs_match_dword_runs_across_64kib_chunk() {
+        let was = vec![0x3Au8; 64 << 10];
+        let mut now = was.clone();
+        for at in [0, 3, 4, 31, 32, 33, 63, 64, 4095, 4096, 32767, 32768, 65532, 65535] {
+            now[at] ^= 0x81;
+        }
+        assert_eq!(word_runs(0x10000, &now, &was), dword_runs(0x10000, &now, &was, 0));
+    }
+
+    #[test]
     fn changed_runs_are_exactly_the_bytes_that_differ() {
         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
         for changes in [vec![], vec![0], vec![299], vec![7, 8, 9], vec![7, 9], vec![15, 16, 17, 23, 24, 64, 65, 66, 67, 68, 69, 70, 71, 72, 298, 299]] {
@@ -4637,9 +4647,11 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        const TAKE_CHUNK: usize = 64 << 10;
         thread_local! {
-            /// A page of title memory, as read.
+            /// Up to 64 KiB of title memory read per syscall to amortize kernel transitions.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            static CARD_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -4650,36 +4662,61 @@ impl Shadow {
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
-            let mut at = from;
-            while at < to {
-                let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
-                // SAFETY: inside the mapping of the copy's CPU side, which
-                // nothing else reads or writes there (the card copies from
-                // it): no shader's range holds it, and the parts of a
-                // refresh lie apart.
-                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+            CARD_RUNS.with_borrow_mut(|card_runs| {
+                card_runs.clear();
+                title.resize(TAKE_CHUNK.min(to - from), 0);
+                let mut at = from;
+                while at < to {
+                    let n = (TAKE_CHUNK - at % TAKE_CHUNK).min(to - at);
+                    let title = &mut title[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                    let was = crate::host::upcheck::on().then(|| held.to_vec());
+                    if whole {
+                        held.copy_from_slice(title);
+                        self.changed(at - start, at - start + n);
+                        match card_runs.last_mut() {
+                            Some(last) if at - start <= last.1 => last.1 = last.1.max(at - start + n),
+                            _ => card_runs.push((at - start, at - start + n)),
+                        }
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, at - start, &was, held);
+                        }
+                        SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                        SEND[2].fetch_add(n as u64, Ordering::Relaxed);
+                        SEND[3].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let runs = word_runs(at, title, held);
+                        for &(a, len) in &runs {
+                            held[a..a + len].copy_from_slice(&title[a..a + len]);
+                            self.changed(at - start + a, at - start + a + len);
+                            let (c0, c1) = (at - start + a, at - start + a + len);
+                            match card_runs.last_mut() {
+                                Some(last) if c0 <= last.1 => last.1 = last.1.max(c1),
+                                _ => card_runs.push((c0, c1)),
+                            }
+                        }
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, at - start, &was, held);
+                        }
+                        SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                        if runs.is_empty() {
+                            SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                        SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                    }
+                    at += n;
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
-                if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                if !card_runs.is_empty() {
+                    self.card_changed_runs(card_runs.drain(..));
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
-                }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                at += n;
-            }
+            });
         });
         to - from
     }
