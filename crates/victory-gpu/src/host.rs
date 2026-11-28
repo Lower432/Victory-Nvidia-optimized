@@ -249,79 +249,133 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
+/// State shared across concurrent callers of [`mapped`] so allocations made
+/// in the same wave wait on one COPY-queue fence without holding a mutex during OS waits.
+struct AsideState {
+    aside: Option<Aside>,
+    flushing: bool,
+    done: u64,
+}
+
+static ASIDE: Mutex<AsideState> = Mutex::new(AsideState { aside: None, flushing: false, done: 0 });
+static ASIDE_CV: std::sync::Condvar = std::sync::Condvar::new();
+static MAPPED_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAPPED_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
-/// path: a tenth of a millisecond to some.
+/// path: concurrent callers coalesce onto one fence wait per wave.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: plain object creation; the objects the list names are kept.
-    unsafe {
-        if aside.is_none() {
-            let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
-                let mut made: Option<ID3D12Resource> = None;
-                device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
-                    D3D12_HEAP_FLAG_NONE,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: 256,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        ..Default::default()
-                    },
-                    state,
-                    None,
-                    &mut made,
-                )?;
-                made.ok_or_else(windows::core::Error::empty)
-            };
-            let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-            let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                ..Default::default()
-            })?;
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
-            list.Close()?;
-            *aside = Some(Aside {
-                queue,
-                list: list.cast()?,
-                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
-                value: 0,
-                _keep: (allocator, [from, to]),
-            });
+    let want = MAPPED_REQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let mut waited_gpu = false;
+    if MAPPED_DONE.load(std::sync::atomic::Ordering::Acquire) < want {
+        struct FlushGuard {
+            target: u64,
+            succeeded: bool,
         }
-        let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        impl Drop for FlushGuard {
+            fn drop(&mut self) {
+                let mut state = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+                if self.succeeded && self.target > state.done {
+                    state.done = self.target;
+                    MAPPED_DONE.store(state.done, std::sync::atomic::Ordering::Release);
+                }
+                state.flushing = false;
+                ASIDE_CV.notify_all();
+            }
+        }
+        let mut state = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+        while state.done < want {
+            if state.flushing {
+                state = ASIDE_CV.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            // SAFETY: plain object creation; the objects the list names are kept.
+            let (event, target, wait) = unsafe {
+                if state.aside.is_none() {
+                    let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
+                        let mut made: Option<ID3D12Resource> = None;
+                        device.CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Width: 256,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                ..Default::default()
+                            },
+                            state,
+                            None,
+                            &mut made,
+                        )?;
+                        made.ok_or_else(windows::core::Error::empty)
+                    };
+                    let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                    let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    })?;
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                    list.CopyBufferRegion(&to, 0, &from, 0, 16);
+                    list.Close()?;
+                    state.aside = Some(Aside {
+                        queue,
+                        list: list.cast()?,
+                        fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                        event: CreateEventW(None, false, false, None)?,
+                        value: 0,
+                        _keep: (allocator, [from, to]),
+                    });
+                }
+                let target = MAPPED_REQ.load(std::sync::atomic::Ordering::SeqCst);
+                let Some(a) = state.aside.as_mut() else {
+                    return Ok(());
+                };
+                a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+                a.value += 1;
+                a.queue.Signal(&a.fence, a.value)?;
+                let wait = a.fence.GetCompletedValue() < a.value;
+                if wait {
+                    a.fence.SetEventOnCompletion(a.value, a.event)?;
+                }
+                (a.event, target, wait)
+            };
+            state.flushing = true;
+            drop(state);
+            let mut guard = FlushGuard { target, succeeded: false };
+            if wait {
+                // SAFETY: `state.flushing` prevents any other thread from touching `Aside::event`.
+                unsafe { WaitForSingleObject(event, INFINITE) };
+            }
+            guard.succeeded = true;
+            drop(guard);
+            waited_gpu = true;
+            break;
         }
     }
     let us = started.elapsed().as_micros() as u64;
-    MAPPED[0].fetch_add(1, Ordering::Relaxed);
+    if waited_gpu {
+        MAPPED[0].fetch_add(1, Ordering::Relaxed);
+    }
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
     let n = MAPPED[0].load(Ordering::Relaxed);
-    if n == 1 || n.is_multiple_of(200) {
+    if waited_gpu && (n == 1 || n.is_multiple_of(200)) {
         tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} fence waves, {:.1} ms, the longest {:.1} ms",
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
             MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
         );
@@ -455,7 +509,11 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let vram = host().and_then(|h| h.video_memory());
+    if vram.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90) {
+        crate::shadow::trim_window_spare();
+    }
+    crate::pool::room(vram);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -2533,21 +2591,25 @@ fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            spare.bytes = 0;
+            spare.low = 0;
+            std::mem::take(&mut spare.kept)
         }
-        spare.bytes = 0;
-        spare.low = 0;
-        std::mem::take(&mut spare.kept)
     };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    if !freed.is_empty() {
+        let count = freed.len() as u64;
+        let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+        drop(freed);
+    }
     clear_spare_uploads(&UPLOAD_SPARE);
     clear_spare_uploads(&SHARED_SPARE);
+    crate::shadow::trim_window_spare();
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -5193,7 +5255,7 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+                let before = self.uav_buffer_now(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -9407,6 +9469,121 @@ impl Batch {
         self.textures.clear();
     }
 
+    /// Flushes `refreshes` (and optional `due` texture refreshes) via the
+    /// light write-watch prune and/or parallel worker pool, returning cleanly.
+    fn execute_copy_refreshes(
+        mut refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        due: Vec<std::sync::Arc<crate::texture::Staging>>,
+        min_wide: usize,
+        allow_single_thread: bool,
+        count_retain_in_preparing: bool,
+    ) {
+        const FEW: usize = 256;
+        const CHUNK: usize = 16;
+        let light = crate::watch::light();
+        let many = refreshes.len() > FEW;
+        if light && !many && !refreshes.is_empty() {
+            let started = std::time::Instant::now();
+            let all = refreshes.len();
+            let journal = crate::watch::read_journal();
+            refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_in(&journal, *from, *to - *from));
+            drop(journal);
+            if count_retain_in_preparing {
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            FLUSHES[2].fetch_add((all - refreshes.len()) as u64, Ordering::Relaxed);
+        }
+        let ahead = refreshes.len() > 1;
+        if ahead {
+            let started = std::time::Instant::now();
+            let ranges: Vec<(usize, usize)> = refreshes
+                .iter()
+                .filter(|r| r.0.asked_ahead())
+                .map(|r| (r.1, r.2))
+                .collect();
+            crate::watch::ask_ahead(&ranges);
+            if count_retain_in_preparing {
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+        let wide = (!allow_single_thread || (wide_refresh() && refreshes.len() >= min_wide)) && refreshes.len() + due.len() > 0;
+        if wide && light {
+            let started = std::time::Instant::now();
+            let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
+            FLUSHES[3].fetch_add(refreshes.len() as u64, Ordering::Relaxed);
+            let has_due = !due.is_empty();
+            let chunks = refreshes.len().div_ceil(CHUNK);
+            crate::shadow::wide_each(due.len() + chunks, move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(c) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let start = c * CHUNK;
+                let end = (start + CHUNK).min(refreshes.len());
+                let mut dirty = [0usize; CHUNK];
+                let mut dirty_n = 0usize;
+                if many {
+                    let mut skipped = 0u64;
+                    {
+                        let journal = crate::watch::read_journal();
+                        for idx in start..end {
+                            let (shadow, from, to) = &refreshes[idx];
+                            if shadow.nothing_new_in(&journal, *from, *to - *from) {
+                                skipped += 1;
+                            } else {
+                                dirty[dirty_n] = idx;
+                                dirty_n += 1;
+                            }
+                        }
+                    }
+                    if skipped > 0 {
+                        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                    }
+                    for &idx in &dirty[..dirty_n] {
+                        let (shadow, from, to) = &refreshes[idx];
+                        Self::update(shadow, *from, *to);
+                    }
+                } else {
+                    for idx in start..end {
+                        let (shadow, from, to) = &refreshes[idx];
+                        Self::update(shadow, *from, *to);
+                    }
+                }
+            });
+            // The time counted is the time it took, not the threads' sum.
+            let took = started.elapsed().as_micros() as u64;
+            let summed0 = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
+            let summed2 = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+            if has_due {
+                PREPARING[2].fetch_sub(summed2, Ordering::Relaxed);
+            }
+            PREPARING[0].fetch_sub(summed0, Ordering::Relaxed);
+            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+        } else if wide && !light {
+            let started = std::time::Instant::now();
+            let before = PREPARING[0].load(Ordering::Relaxed);
+            FLUSHES[3].fetch_add(refreshes.len() as u64, Ordering::Relaxed);
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = refreshes
+                .into_iter()
+                .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
+                .collect();
+            crate::shadow::wide_run(jobs);
+            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
+            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+        } else {
+            for staging in due {
+                staging.refresh();
+            }
+            for (shadow, from, to) in refreshes {
+                Self::update(&shadow, from, to);
+            }
+        }
+        if ahead {
+            crate::watch::ask_ahead_done();
+        }
+    }
+
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
@@ -9449,45 +9626,7 @@ impl Batch {
         FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
-        let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
-        let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
-        let ahead = spans.len() > 1;
-        if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
-        }
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
-        });
-        if ahead {
-            crate::watch::ask_ahead_done();
-        }
-        // The time counted is the time it took, not the threads' sum.
-        let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
-        PREPARING[0].fetch_add(took, Ordering::Relaxed);
+        Self::execute_copy_refreshes(spans, due, 1, false, false);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -9591,69 +9730,8 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
-        const FEW: usize = 256;
-        let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
-            let started = std::time::Instant::now();
-            let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
-        }
-        // One write-watch asking for the copies that lie close together,
-        // not one per copy.
-        let ahead = self.refreshes.len() > 1;
-        if ahead {
-            let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
-        if wide_refresh() && self.refreshes.len() >= 4 {
-            // Each copy on its own, several at a time: a copy's refresh
-            // writes that copy and reads title memory, nothing of another's.
-            // The time counted is the time it took, not the threads' sum.
-            let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
-            FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
-            if light {
-                // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
-                });
-            } else {
-                let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                    .refreshes
-                    .drain(..)
-                    .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
-                    .collect();
-                crate::shadow::wide_run(jobs);
-            }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
-        } else {
-            for (shadow, from, to) in self.refreshes.drain(..) {
-                Self::update(&shadow, from, to);
-            }
-        }
-        if ahead {
-            crate::watch::ask_ahead_done();
-        }
+        let refreshes = std::mem::take(&mut self.refreshes);
+        Self::execute_copy_refreshes(refreshes, Vec::new(), 4, true, true);
     }
 }
 
@@ -11357,6 +11435,16 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_with(size, true)
+    }
+
+    /// Device-local UAV buffer for internal passes submitted strictly after creation
+    /// (skips CREATE_NOT_RESIDENT + MakeResident + COPY-queue mapped fence waits).
+    pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_with(size, false)
+    }
+
+    fn uav_buffer_with(&self, size: u64, wait_residency: bool) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11378,11 +11466,12 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let flags = if wait_residency { not_resident() } else { D3D12_HEAP_FLAG_NONE };
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                flags,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -11393,7 +11482,12 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = if wait_residency {
+            made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b)))
+                .and_then(|()| mapped(&self.device))
+        } else {
+            made
+        };
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -12536,4 +12630,3 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare.take(128 << 10), None);
     }
 }
-

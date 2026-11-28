@@ -45,10 +45,14 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
+    ("VICTORY_THIN_GATE", "0"),
     ("VICTORY_JOIN_PARTS", "8"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
+    ("VICTORY_WIDE_SPIN", "50"),
+    ("VICTORY_LAND_SKIP", "1"),
+    ("VICTORY_LAND_THREADS", "6"),
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
