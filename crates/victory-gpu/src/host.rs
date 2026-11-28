@@ -9479,7 +9479,7 @@ impl Batch {
         count_retain_in_preparing: bool,
     ) {
         const FEW: usize = 256;
-        const CHUNK: usize = 16;
+        const CHUNK: usize = 8;
         let light = crate::watch::light();
         let many = refreshes.len() > FEW;
         if light && !many && !refreshes.is_empty() {
@@ -9512,27 +9512,28 @@ impl Batch {
             let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
             FLUSHES[3].fetch_add(refreshes.len() as u64, Ordering::Relaxed);
             let has_due = !due.is_empty();
-            let chunks = refreshes.len().div_ceil(CHUNK);
-            crate::shadow::wide_each(due.len() + chunks, move |i| {
+            // Chunk only large batches (`many`) so small/medium flushes retain full work-stealing granularity.
+            let work = if many { refreshes.len().div_ceil(CHUNK) } else { refreshes.len() };
+            crate::shadow::wide_each(due.len() + work, move |i| {
                 // The textures first: they are the longer pieces.
-                let Some(c) = i.checked_sub(due.len()) else {
+                let Some(idx) = i.checked_sub(due.len()) else {
                     due[i].refresh();
                     return;
                 };
-                let start = c * CHUNK;
-                let end = (start + CHUNK).min(refreshes.len());
-                let mut dirty = [0usize; CHUNK];
-                let mut dirty_n = 0usize;
                 if many {
+                    let start = idx * CHUNK;
+                    let end = (start + CHUNK).min(refreshes.len());
+                    let mut dirty = [0usize; CHUNK];
+                    let mut dirty_n = 0usize;
                     let mut skipped = 0u64;
                     {
                         let journal = crate::watch::read_journal();
-                        for idx in start..end {
-                            let (shadow, from, to) = &refreshes[idx];
+                        for pos in start..end {
+                            let (shadow, from, to) = &refreshes[pos];
                             if shadow.nothing_new_in(&journal, *from, *to - *from) {
                                 skipped += 1;
                             } else {
-                                dirty[dirty_n] = idx;
+                                dirty[dirty_n] = pos;
                                 dirty_n += 1;
                             }
                         }
@@ -9540,15 +9541,13 @@ impl Batch {
                     if skipped > 0 {
                         FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
                     }
-                    for &idx in &dirty[..dirty_n] {
-                        let (shadow, from, to) = &refreshes[idx];
+                    for &pos in &dirty[..dirty_n] {
+                        let (shadow, from, to) = &refreshes[pos];
                         Self::update(shadow, *from, *to);
                     }
                 } else {
-                    for idx in start..end {
-                        let (shadow, from, to) = &refreshes[idx];
-                        Self::update(shadow, *from, *to);
-                    }
+                    let (shadow, from, to) = &refreshes[idx];
+                    Self::update(shadow, *from, *to);
                 }
             });
             // The time counted is the time it took, not the threads' sum.
