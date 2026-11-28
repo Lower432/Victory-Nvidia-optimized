@@ -39,6 +39,7 @@ pub(crate) struct Indirects {
 }
 
 /// A list's, shared with the report's table of lists.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) type Shared = Arc<Mutex<Indirects>>;
 
 impl Indirects {
