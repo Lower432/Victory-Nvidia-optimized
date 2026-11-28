@@ -34,9 +34,15 @@ param(
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
     # begins as soon as the last is done. 30: the title's own rate.
     [ValidateRange(1, 1000)][int]$Fps = 1000,
+    # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
+    # PRELOAD SHADERS starts this again with it.
+    [switch]$Preload,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
+# The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
+# switches below are cleared).
+$preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
 # What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'victory-settings.txt'
@@ -63,6 +69,8 @@ $settings = @{
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+    # A frame's texture passes within 8 ms together; helpers woken at each submission's start; helper priority up
+    VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
@@ -143,8 +151,22 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
-$writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+$writer.WriteLine("# console=$console build=$Build preload=$preload switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
+try {
+    if ($preload) {
+        # With this start's switches (the translations depend on them); its lines go to the log too.
+        Write-Host 'Preloading shaders before the game starts. This takes a while (see the lines below).'
+        $began = Get-Date
+        # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
+        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
+        $how = if ($LASTEXITCODE -eq 0) { 'done' } else { "ended with code $LASTEXITCODE" }
+        $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, ((Get-Date) - $began).TotalMinutes
+        $writer.WriteLine("# $said"); Write-Host $said
+    }
+}
+finally { Pop-Location }
+Push-Location $repo
 try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
 finally { Pop-Location; $writer.Dispose() }

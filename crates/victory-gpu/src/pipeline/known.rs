@@ -205,13 +205,30 @@ pub fn fingerprint() -> String {
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
+    h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
+    super::samplers::use_folder(dir.with_file_name("pipelines"));
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// The translations and the host pipeline library of a run are in the cache
+/// folder `shaders`'s neighbours: what [`make`] makes from now on is stored in
+/// that library (`victory preload`), which the runs load at their start.
+pub fn use_library(shaders: PathBuf) {
+    let pipelines = shaders.with_file_name("pipelines");
+    super::samplers::use_folder(pipelines.clone());
+    super::library::use_pipeline_cache(pipelines);
+    crate::shader_cache::use_shader_cache(shaders);
+}
+
+/// Writes the library [`use_library`] filled.
+pub fn keep_library() {
+    super::library::save(true);
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
